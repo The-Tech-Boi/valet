@@ -6,6 +6,8 @@
   valet
 </h1>
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/the-tech-boi-valet-1ox831?v=cf68106cd7afc8e6871129318b35002c)](https://m8ven.ai/mcp/the-tech-boi-valet-1ox831?s=readme)
+
 valet lets a script or a coding assistant *use* a password, token or login from your Vaultwarden (or
 Bitwarden) vault without ever holding it, the same way an SSH agent signs for you without handing out your
 private key. It is a small local MCP server and command-line tool for Windows: one executable, no runtime
