@@ -60,6 +60,26 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
         "name": name,
         "description": description,
         "inputSchema": {"type": "object", "properties": properties, "required": required},
+        "annotations": annotations(name),
+    })
+}
+
+/// MCP behaviour hints, so clients can warn before a call that may change things.
+fn annotations(name: &str) -> Value {
+    // (read-only, destructive, idempotent, reaches other machines)
+    let (read_only, destructive, idempotent, open_world) = match name {
+        "list_credentials" => (true, false, true, false),
+        "check_credentials" => (true, false, true, true),
+        "browser_login" => (false, false, true, true),
+        "rdp_open" => (false, false, false, true),
+        // http_request, ssh_exec, win_exec, sql_query: whatever the request or command does.
+        _ => (false, true, false, true),
+    };
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
     })
 }
 
@@ -185,6 +205,10 @@ mod tests {
             names,
             ["browser_login", "check_credentials", "http_request", "list_credentials", "rdp_open", "sql_query", "ssh_exec", "win_exec"]
         );
+        for t in resp[1]["result"]["tools"].as_array().unwrap() {
+            let hints = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
+            assert!(hints.iter().all(|h| t["annotations"][h].is_boolean()), "{t}");
+        }
         let text = resp[2]["result"]["content"][0]["text"].as_str().unwrap();
         assert_clean(text);
         let result: Value = serde_json::from_str(text).unwrap();
