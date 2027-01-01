@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::bitwarden;
 use crate::cred::Cred;
 use crate::crypto::{self, uuid, Kdf, Key};
 
@@ -108,6 +109,23 @@ impl Vault {
         Ok(())
     }
 
+    /// Unlock with the key held by a running Bitwarden app (may show a Windows Hello prompt).
+    pub async fn unlock_from_bitwarden(&mut self) -> Result<()> {
+        let sync = self.fetch().await?;
+        let key = bitwarden::user_key(user_id(&sync)?).await?;
+        self.keys = Some(with_user_key(key, &sync["profile"])?);
+        self.sync = Some(sync);
+        Ok(())
+    }
+
+    /// Offer the unlock to a running Bitwarden app, if it shares unlocks.
+    pub async fn unlock_bitwarden(&self) -> Result<()> {
+        match (&self.sync, &self.keys) {
+            (Some(sync), Some(keys)) => bitwarden::share(user_id(sync)?, &keys.user).await,
+            _ => bail!("vault is locked"),
+        }
+    }
+
     pub fn is_unlocked(&self) -> bool {
         self.keys.is_some()
     }
@@ -128,7 +146,7 @@ impl Vault {
         Ok(())
     }
 
-    /// Login items (type 1) in the collection with this name or id, decrypted.
+    /// Login and SSH key items in the collection with this name or id, decrypted.
     pub fn creds(&self, collection: &str) -> Result<Vec<Cred>> {
         match (&self.sync, &self.keys) {
             (Some(sync), Some(keys)) => creds_from(sync, keys, collection),
@@ -179,7 +197,12 @@ impl Vault {
                 token
             }
         };
-        let r = self.http.get(self.url("/api/sync?excludeDomains=true")).bearer_auth(&*token);
+        // The server leaves SSH key items out for clients older than 2024.12.
+        let r = self
+            .http
+            .get(self.url("/api/sync?excludeDomains=true"))
+            .bearer_auth(&*token)
+            .header("Bitwarden-Client-Version", "2025.1.0");
         response(r.send().await?).await
     }
 }
@@ -216,8 +239,17 @@ fn unlock_keys(password: &str, kdf: &Kdf, profile: &Value) -> Result<Keys> {
     let master = crypto::stretch(&*crypto::master_key(password, email, kdf)?)?;
     let user = crypto::decrypt(profile["key"].as_str().context("sync has no user key")?, &master)
         .map_err(|_| anyhow!("wrong master password"))?;
+    with_user_key(user, profile)
+}
+
+/// Decrypts the private key, which also proves that `user` is this account's key.
+fn with_user_key(user: Key, profile: &Value) -> Result<Keys> {
     let private = profile["privateKey"].as_str().map(|p| crypto::decrypt(p, &user)).transpose()?;
     Ok(Keys { user, private })
+}
+
+fn user_id(sync: &Value) -> Result<&str> {
+    sync["profile"]["id"].as_str().context("sync has no profile id")
 }
 
 fn list(v: &Value) -> impl Iterator<Item = &Value> {
@@ -253,7 +285,7 @@ fn creds_from(sync: &Value, keys: &Keys, collection: &str) -> Result<Vec<Cred>> 
         bail!("collection {collection:?} matched {} collections; use the collection id", ids.len())
     };
     list(&sync["ciphers"])
-        .filter(|c| c["type"] == 1 && c["deletedDate"].is_null() && list(&c["collectionIds"]).any(|x| x == cid))
+        .filter(|c| (c["type"] == 1 || c["type"] == SSH_KEY) && c["deletedDate"].is_null() && list(&c["collectionIds"]).any(|x| x == cid))
         .map(|c| cred(c, key_for(c)?))
         .collect()
 }
@@ -283,7 +315,7 @@ fn cred(c: &Value, base: &Key) -> Result<Cred> {
             fields.insert(name, Zeroizing::new(s(&f["value"])?.trim().to_string()));
         }
     }
-    Ok(Cred {
+    let mut cred = Cred {
         id: c["id"].as_str().unwrap_or("").to_string(),
         name: s(&c["name"])?.to_string(),
         username: s(&login["username"])?.to_string(),
@@ -291,8 +323,19 @@ fn cred(c: &Value, base: &Key) -> Result<Cred> {
         totp: s(&login["totp"])?,
         uris,
         fields,
-    })
+    };
+    if c["type"] == SSH_KEY {
+        // No login part: the private key stands in for the password, and the user and the
+        // ssh:// URIs come from the custom fields `username` and `uri` (several: comma or space).
+        cred.password = s(&c["sshKey"]["privateKey"])?;
+        cred.username = cred.field("username").to_string();
+        cred.uris = cred.field("uri").split([',', ' ']).filter(|u| !u.is_empty()).map(String::from).collect();
+    }
+    Ok(cred)
 }
+
+/// Bitwarden cipher type of an SSH key item (1 is a login).
+const SSH_KEY: u8 = 5;
 
 /// DPAPI (current user) protect or unprotect.
 fn dpapi(data: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
@@ -357,6 +400,14 @@ mod tests {
     fn wrong_password() {
         let err = keys("wrong horse").err().unwrap();
         assert_eq!(err.to_string(), "wrong master password");
+    }
+
+    #[test]
+    fn user_key_from_elsewhere() {
+        let (sync, keys) = keys("correct horse").unwrap();
+        let same = with_user_key(keys.user.clone(), &sync["profile"]).unwrap();
+        assert_eq!(creds_from(&sync, &same, "Valet").unwrap().len(), 2);
+        assert!(with_user_key(vec![1; 64].into(), &sync["profile"]).is_err());
     }
 
     #[test]

@@ -130,25 +130,26 @@ impl Agent {
         }
     }
 
-    /// Ask the master password (up to 3 tries) if the vault is locked.
+    /// If the vault is locked, unlock through the Bitwarden app, else ask the master password (up to 3 tries).
     async fn unlock(&self, vault: &Mutex<Vault>) -> Result<()> {
         let mut v = vault.lock().await; // held while asking: concurrent callers wait for this unlock
+        if v.is_unlocked() || v.unlock_from_bitwarden().await.is_ok() {
+            return Ok(());
+        }
         let mut error: Option<String> = None;
         for _ in 0..3 {
-            if v.is_unlocked() {
-                return Ok(());
-            }
             let (ui, email, shown) = (self.ui.clone(), v.email().to_string(), error.clone());
             let password = tokio::task::spawn_blocking(move || ui.master_password(&email, shown.as_deref()))
                 .await
                 .map_err(fail)?
                 .ok_or_else(|| Error::Denied("unlock cancelled".into()))?;
-            if let Err(e) = v.unlock(&password).await {
-                error = Some(fail(e).to_string());
+            match v.unlock(&password).await {
+                Ok(()) => {
+                    let _ = v.unlock_bitwarden().await; // best effort: it may not run or not share unlocks
+                    return Ok(());
+                }
+                Err(e) => error = Some(fail(e).to_string()),
             }
-        }
-        if v.is_unlocked() {
-            return Ok(());
         }
         Err(Error::Failed(format!("vault not unlocked: {}", error.unwrap_or_default())))
     }

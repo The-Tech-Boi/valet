@@ -18,7 +18,7 @@ impl Broker {
     pub(crate) async fn check(&self, args: &Value, caller: &str) -> Result<Value> {
         let names: Vec<String> = opt(args, "credentials")?.unwrap_or_default();
         let creds: Vec<Cred> = self
-            .creds(false)
+            .creds(true)
             .await?
             .into_iter()
             .filter(|c| names.is_empty() || names.contains(&c.name) || names.contains(&c.id))
@@ -41,7 +41,7 @@ impl Broker {
         let checks = creds.iter().flat_map(|c| c.uris.iter().map(move |u| (c, u))).map(|(c, u)| async move {
             let (result, detail) = {
                 let _permit = gate.acquire().await;
-                check_one(c, u).await.unwrap_or_else(|e| ("failed", e.to_string().chars().take(300).collect()))
+                check_one(c, u, self.ssh).await.unwrap_or_else(|e| ("failed", e.to_string().chars().take(300).collect()))
             };
             let r = Redactor::for_cred(c);
             let entry = audit::Entry {
@@ -64,7 +64,7 @@ impl Broker {
     }
 }
 
-async fn check_one(c: &Cred, uri: &str) -> Result<(&'static str, String)> {
+async fn check_one(c: &Cred, uri: &str, ssh: bool) -> Result<(&'static str, String)> {
     if !uri.contains("://") {
         return bare_host(uri).await;
     }
@@ -86,6 +86,7 @@ async fn check_one(c: &Cred, uri: &str) -> Result<(&'static str, String)> {
             let code = http::request(c, request).await?["status"].as_u64().unwrap_or(0);
             Ok((if code == 401 || code == 403 { "failed" } else { "ok" }, format!("HTTP {code}")))
         }
+        "ssh" if !ssh => Ok(("skipped", "ssh_exec is off (VALET_SSH)".into())),
         "rdp" => Ok(("skipped", "RDP sign-in cannot be tested without opening a session".into())),
         s if default_port(s).is_some() => Ok(("ok", probe(c, &c.endpoint(&[s], u.host_str())?).await?)),
         s => Ok(("skipped", format!("unknown scheme {s:?}"))),

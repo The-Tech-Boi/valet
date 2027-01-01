@@ -110,13 +110,15 @@ pub struct Broker {
     approver: Approver,
     pub(crate) home: PathBuf,
     cdp: String,
+    /// Whether ssh_exec may be used (`ssh::enabled`).
+    pub(crate) ssh: bool,
     /// (credential id, tool) -> its "today" answer.
     approved: Mutex<HashMap<(String, Tool), Today>>,
 }
 
 impl Broker {
     pub fn new(source: Source, approver: Approver, home: PathBuf, cdp: String) -> Broker {
-        Broker { source, approver, home, cdp, approved: Mutex::default() }
+        Broker { source, approver, home, cdp, ssh: ssh::enabled(), approved: Mutex::default() }
     }
 
     pub(crate) async fn creds(&self, sync: bool) -> Result<Vec<Cred>> {
@@ -194,6 +196,9 @@ impl Broker {
         let out = match tool {
             "list_credentials" => self.list().await,
             "check_credentials" => self.check(&args, caller).await,
+            "ssh_exec" if !self.ssh => {
+                Err(Error::Refused("ssh_exec is off; use the normal ssh command, or set VALET_SSH=yes and run `valet stop`".into()))
+            }
             _ => match Tool::parse(tool).filter(|t| *t != Tool::Run) {
                 Some(t) => return self.with_cred(t, &args, caller).await,
                 None => Err(Error::Refused(format!("unknown tool {tool:?}"))),
@@ -273,8 +278,9 @@ impl Broker {
     }
 
     async fn list(&self) -> Result<Value> {
+        // Sync first: items added or changed in the vault show up without locking valet.
         let out: Vec<Value> = self
-            .creds(false)
+            .creds(true)
             .await?
             .iter()
             .map(|c| {
@@ -287,7 +293,7 @@ impl Broker {
                     }
                 }
                 let endpoints = c.endpoints();
-                for t in Tool::ALL {
+                for t in Tool::ALL.into_iter().filter(|t| self.ssh || *t != Tool::SshExec) {
                     let targets: Vec<String> =
                         endpoints.iter().filter(|e| t.schemes().contains(&e.scheme.as_str())).map(Endpoint::to_string).collect();
                     if !targets.is_empty() {
@@ -369,7 +375,9 @@ pub(crate) mod tests {
 
     pub fn broker(creds: Vec<Cred>, answer: Answer, home: &std::path::Path) -> (Broker, Arc<Mutex<Vec<Approval>>>) {
         let (a, calls) = approver(answer);
-        (Broker::new(Source::Fixed(creds), a, home.to_path_buf(), "http://127.0.0.1:1".into()), calls)
+        let mut b = Broker::new(Source::Fixed(creds), a, home.to_path_buf(), "http://127.0.0.1:1".into());
+        b.ssh = true;
+        (b, calls)
     }
 
     pub fn temp_home(tag: &str) -> PathBuf {
@@ -402,6 +410,20 @@ pub(crate) mod tests {
             Cred::test("db", &["mssql://10.0.0.9:1444"], PASSWORD, &[("broker_approval", "never")]),
             Cred { totp: Zeroizing::new(SEED.into()), ..Cred::test("web", &["https://web.test/login"], PASSWORD, &[]) },
         ]
+    }
+
+    #[test]
+    fn ssh_is_off_unless_enabled() {
+        let home = temp_home("ssh-off");
+        let (mut b, calls) = broker(items(), Answer::Once, &home);
+        b.ssh = false;
+        let out = rt().block_on(b.call("ssh_exec", json!({"credential": "box", "command": "id"}), "t"));
+        assert!(out["error"].as_str().unwrap().contains("ssh_exec is off"), "{out}");
+        let list = rt().block_on(b.call("list_credentials", json!({}), "t"));
+        assert!(!list.to_string().contains("ssh_exec"), "{list}");
+        let check = rt().block_on(b.call("check_credentials", json!({"credentials": ["box"]}), "t"));
+        assert_eq!(check["results"][0]["result"], "skipped");
+        assert_eq!(calls.lock().unwrap().len(), 1, "only check_credentials asks");
     }
 
     #[test]
