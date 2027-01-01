@@ -33,7 +33,7 @@ use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const ERROR_FILE_NOT_FOUND: i32 = 2;
-const ERROR_PIPE_BUSY: i32 = 231;
+pub const ERROR_PIPE_BUSY: i32 = 231;
 const DETACHED_PROCESS: u32 = 0x8;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
 const HANDLE_FLAG_INHERIT: u32 = 1;

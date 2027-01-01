@@ -9,7 +9,7 @@
 //! This is Bitwarden's internal protocol (read from 2026.11) and may change with any release, so a
 //! failure here only means valet asks for the master password.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -43,28 +43,29 @@ pub async fn user_key(user_id: &str) -> Result<Key> {
         bail!("Bitwarden cannot unlock with Windows Hello: {status}");
     }
     let r: Unlocked = timeout(Duration::from_secs(90), link.request("UnlockBiometrics", json!({"user_id": user_id}))).await??;
-    decode(&r.user_key.context("Windows Hello was cancelled")?)
+    let key = decode(&r.user_key.context("Windows Hello was cancelled")?)?;
+    let _ = link.offer(user_id, &key).await; // best effort: unlock the app too
+    Ok(key)
 }
 
 /// Offers `key` to a running Bitwarden, which unlocks with it if shared unlock is on.
 pub async fn share(user_id: &str, key: &Key) -> Result<()> {
-    let mut link = connect().await?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let b64 = Zeroizing::new(STANDARD.encode(key));
-    let msg = Zeroizing::new(format!(
-        r#"{{"user_id":"{user_id}","state":{{"lock_state":{{"Unlocked":{{"user_key":"{}"}}}},"changed_at":{now}}}}}"#,
-        *b64
-    ));
-    link.send(SYNC_TOPIC, msg.as_bytes()).await?;
-    // Any answer means the message before it was read, so the pipe can close.
-    timeout(ANSWER, link.request::<Value>("DiscoverRequest", Value::Null)).await??;
-    Ok(())
+    connect().await?.offer(user_id, key).await
 }
 
 async fn connect() -> Result<Link<NamedPipeClient>> {
     let home = std::env::var("USERPROFILE")?;
     let name = format!(r"\\.\pipe\{}.s.bw", URL_SAFE_NO_PAD.encode(Sha256::digest(home.as_bytes())));
-    let pipe = ClientOptions::new().open(&name).context("the Bitwarden app is not running")?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let pipe = loop {
+        match ClientOptions::new().open(&name) {
+            // Another client is connecting; the app opens the next pipe instance right after.
+            Err(e) if e.raw_os_error() == Some(ipc::ERROR_PIPE_BUSY) && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            r => break r.context("the Bitwarden app is not running")?,
+        }
+    };
     ipc::check_owner(&pipe, &name)?;
     timeout(ANSWER, Link::open(pipe)).await?
 }
@@ -159,6 +160,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
         self.send("RpcRequestMessage", msg.to_string().as_bytes()).await?;
         let r: Response<T> = serde_json::from_slice(&self.receive(&topic).await?).map_err(|_| anyhow!("unexpected answer to {name}"))?;
         r.result.map_err(|e| anyhow!("Bitwarden refused {name}: {e}"))
+    }
+
+    /// Announces this client as unlocked just now, which a locked app with shared unlock on follows.
+    async fn offer(&mut self, user_id: &str, key: &Key) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        let b64 = Zeroizing::new(STANDARD.encode(key));
+        let msg = Zeroizing::new(format!(
+            r#"{{"user_id":"{user_id}","state":{{"lock_state":{{"Unlocked":{{"user_key":"{}"}}}},"changed_at":{now}}}}}"#,
+            *b64
+        ));
+        self.send(SYNC_TOPIC, msg.as_bytes()).await?;
+        // Any answer means the message before it was read, so the pipe can close.
+        timeout(ANSWER, self.request::<Value>("DiscoverRequest", Value::Null)).await??;
+        Ok(())
     }
 
     /// Announces this client as locked since time 0, older than any state the app holds, so it
@@ -325,5 +340,15 @@ mod tests {
         println!("{}", link.request::<Value>("DiscoverRequest", Value::Null).await.unwrap());
         let id = std::env::var("VALET_TEST_USER_ID").unwrap();
         println!("{}", link.request::<Value>("GetBiometricsStatus", json!({"user_id": id})).await.unwrap());
+    }
+
+    /// Against the running, unlocked app with shared unlock on: it must hand over the key unprompted.
+    #[tokio::test]
+    #[ignore]
+    async fn live_shared_unlock() {
+        let id = std::env::var("VALET_TEST_USER_ID").unwrap();
+        let mut link = connect().await.unwrap();
+        let got = timeout(ANSWER, link.shared_key(&id)).await;
+        assert!(matches!(got, Ok(Ok(_))), "no key within {ANSWER:?}");
     }
 }
