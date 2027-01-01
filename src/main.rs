@@ -20,6 +20,7 @@ mod redact;
 mod run;
 mod sql;
 mod ssh;
+mod sshagent;
 mod sspi;
 mod ui;
 mod vault;

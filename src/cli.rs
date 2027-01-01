@@ -9,11 +9,11 @@ use crate::agent::{cdp, home};
 use crate::cred::fail;
 use crate::ui::Ui;
 use crate::vault::Vault;
-use crate::{agent, browser, install, ipc, mcp, run};
+use crate::{agent, browser, install, ipc, mcp, run, sshagent};
 
 const USAGE: &str = "usage:
   valet                 MCP server on stdio
-  valet install         copy valet to %LOCALAPPDATA%\\Programs\\valet, add it to PATH, then setup
+  valet install         copy valet to %LOCALAPPDATA%\\Programs\\valet, add it to PATH, connect Git's ssh, setup
   valet uninstall       undo install (your login in %LOCALAPPDATA%\\valet stays)
   valet setup           connect to the vault: URL and personal API key (a window)
   valet unlock | lock   unlock (Bitwarden app, else master password) or lock the agent
@@ -58,10 +58,18 @@ pub fn main(args: Vec<String>) -> i32 {
             };
             println!("Installed {}; open a new terminal to use `valet` there.", exe.display());
             println!("MCP clients: register a stdio server with the command {}", exe.display());
+            match sshagent::install(&exe) {
+                Ok(true) => println!("Git's ssh now uses the Windows SSH agent too (one Include added to ~/.ssh/config)."),
+                Ok(false) => {}
+                Err(e) => eprintln!("valet: Git's ssh not connected to the Windows SSH agent: {e:#}"),
+            }
             if matches!(Vault::load(&home()), Ok(Some(_))) { 0 } else { connect() }
         }
         ["uninstall"] => {
             let _ = ipc::send(&json!({"op": "stop"}), false);
+            if let Err(e) = sshagent::uninstall() {
+                eprintln!("valet: cannot undo the change to ~/.ssh/config: {e:#}");
+            }
             match install::uninstall() {
                 Ok(()) => {
                     println!("Removed {} and its PATH entry. Your login stays in {}.", install::dir().display(), home().display());
@@ -70,6 +78,7 @@ pub fn main(args: Vec<String>) -> i32 {
                 Err(e) => fail_with(format!("{e:#}")),
             }
         }
+        ["ssh-agent"] => i32::from(!sshagent::ready()), // asked by ~/.ssh/valet.conf
         ["setup"] => connect(),
         ["browser"] => browser::start(&cdp(), &home()).map_or_else(fail_with, |_| 0),
         ["run", ..] => run::main(&args[1..]),

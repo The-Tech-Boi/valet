@@ -98,6 +98,19 @@ Environment variables (no config files):
 | `VALET_CDP` | `http://127.0.0.1:9333` |
 | `VALET_DIR` | `%LOCALAPPDATA%\valet` (login, audit log, browser profile) |
 
+## SSH from Git Bash
+
+Coding assistants often run commands in Git Bash, whose `ssh` cannot reach the Windows SSH agent, so keys kept in
+Bitwarden fail there with "Permission denied". `valet install` fixes that for `ssh`, `scp`, `sftp` and `git`: they
+use the same keys as Windows' own `ssh`, from any program, with nothing else to set up.
+
+It needs an SSH agent on Windows: turn on *Enable SSH agent* in Bitwarden desktop, or start the OpenSSH agent
+service. valet passes signing requests on and never sees a key. What the agent asks before it signs is its own
+setting.
+
+`valet install` adds one `Include` at the top of `~/.ssh/config` (if the `.ssh` folder exists) that only Git's `ssh`
+can read, and `valet uninstall` takes it out. If you set `SSH_AUTH_SOCK` yourself, valet stays out of the way.
+
 ## Setting up a vault item
 
 An item is an ordinary login (username, password, optional TOTP) in the `Agent` collection. Its URIs say
@@ -246,10 +259,10 @@ failed ones in the vault, then check again.
 
 ```
 valet                   MCP server on stdio (what MCP clients run)
-valet install           copy to %LOCALAPPDATA%\Programs\valet, add to PATH, then setup
+valet install           copy to %LOCALAPPDATA%\Programs\valet, add to PATH, connect Git's ssh, then setup
 valet uninstall         undo install (your login in %LOCALAPPDATA%\valet stays)
 valet setup             connect to the vault: URL and personal API key
-valet unlock | lock     unlock (asks the master password) or lock the agent
+valet unlock | lock     unlock (Bitwarden app, else master password) or lock the agent
 valet status            locked/unlocked, item count
 valet stop              stop the background agent
 valet run ... -- CMD    see above

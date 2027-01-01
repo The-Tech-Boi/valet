@@ -15,7 +15,7 @@ use crate::broker::{Approval, Approver, Broker, Source};
 use crate::cred::{fail, Error, Result};
 use crate::ui::Ui;
 use crate::vault::Vault;
-use crate::{cli, ipc};
+use crate::{cli, ipc, sshagent};
 
 /// VALET_DIR, else %LOCALAPPDATA%\valet.
 pub fn home() -> PathBuf {
@@ -60,6 +60,9 @@ pub async fn run() -> anyhow::Result<()> {
         (v, broker)
     });
     let agent = Arc::new(Agent { connected, ui, collection });
+    if let Err(e) = sshagent::start().await {
+        eprintln!("valet agent: no SSH agent for Git's ssh: {e:#}");
+    }
     let stop = Arc::new(Notify::new());
     loop {
         tokio::select! {
@@ -103,6 +106,7 @@ impl Agent {
 
     async fn handle(&self, op: &str, req: &Value, vault: &Mutex<Vault>, broker: &Broker, caller: &str) -> Result<Value> {
         match op {
+            "ping" => Ok(json!({"status": "ok"})),
             "status" => {
                 let v = vault.lock().await;
                 if !v.is_unlocked() {

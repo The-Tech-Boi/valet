@@ -3,7 +3,7 @@
 //! JSON response line. The client starts the agent if the pipe is not there.
 //!
 //! Requests: {"op":"call","tool","args"}, {"op":"resolve","refs","what"}, {"op":"unlock"},
-//! {"op":"lock"}, {"op":"status"}, {"op":"stop"}.
+//! {"op":"lock"}, {"op":"status"}, {"op":"ping"}, {"op":"stop"}.
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
