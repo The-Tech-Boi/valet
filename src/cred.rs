@@ -175,6 +175,7 @@ pub struct Cred {
     pub id: String,
     pub name: String,
     pub username: String,
+    /// The password, or for an SSH key item its private key (OpenSSH text).
     pub password: Zeroizing<String>,
     /// TOTP seed: base32 or an otpauth:// URI. Empty if none.
     pub totp: Zeroizing<String>,

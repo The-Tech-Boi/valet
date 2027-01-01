@@ -16,7 +16,7 @@ const USAGE: &str = "usage:
   valet install         copy valet to %LOCALAPPDATA%\\Programs\\valet, add it to PATH, then setup
   valet uninstall       undo install (your login in %LOCALAPPDATA%\\valet stays)
   valet setup           connect to the vault: URL and personal API key (a window)
-  valet unlock | lock   unlock (asks the master password) or lock the agent
+  valet unlock | lock   unlock (Bitwarden app, else master password) or lock the agent
   valet status          locked/unlocked, item count
   valet stop            stop the background agent
   valet run [-e NAME=valet://ITEM/FIELD] [--env-file F] -- COMMAND...

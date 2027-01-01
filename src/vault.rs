@@ -13,11 +13,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::bitwarden;
 use crate::cred::Cred;
 use crate::crypto::{self, uuid, Kdf, Key};
 
 /// Bitwarden DeviceType 23 = Windows CLI.
 const DEVICE_TYPE: &str = "23";
+/// Vaultwarden 1.38 refuses a login without it, and servers leave SSH key items out of a sync for
+/// clients older than 2024.12. Below 2026.10.1, the first version with V2 encryption, which valet lacks.
+const CLIENT_VERSION: (&str, &str) = ("Bitwarden-Client-Version", "2025.1.0");
 
 #[derive(serde::Serialize, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 struct Login {
@@ -108,6 +112,24 @@ impl Vault {
         Ok(())
     }
 
+    /// Unlock with the key held by a running Bitwarden app (may show a Windows Hello prompt). False if
+    /// the app has none to give; an error if the vault server cannot be used, so no password will help.
+    pub async fn unlock_from_bitwarden(&mut self) -> Result<bool> {
+        let sync = self.fetch().await?;
+        let Ok(key) = bitwarden::user_key(user_id(&sync)?).await else { return Ok(false) };
+        self.keys = Some(with_user_key(key, &sync["profile"])?);
+        self.sync = Some(sync);
+        Ok(true)
+    }
+
+    /// Offer the unlock to a running Bitwarden app, if it shares unlocks.
+    pub async fn unlock_bitwarden(&self) -> Result<()> {
+        match (&self.sync, &self.keys) {
+            (Some(sync), Some(keys)) => bitwarden::share(user_id(sync)?, &keys.user).await,
+            _ => bail!("vault is locked"),
+        }
+    }
+
     pub fn is_unlocked(&self) -> bool {
         self.keys.is_some()
     }
@@ -128,7 +150,7 @@ impl Vault {
         Ok(())
     }
 
-    /// Login items (type 1) in the collection with this name or id, decrypted.
+    /// Login and SSH key items in the collection with this name or id, decrypted.
     pub fn creds(&self, collection: &str) -> Result<Vec<Cred>> {
         match (&self.sync, &self.keys) {
             (Some(sync), Some(keys)) => creds_from(sync, keys, collection),
@@ -168,18 +190,21 @@ impl Vault {
                     .http
                     .post(self.url("/identity/connect/token"))
                     .header("content-type", "application/x-www-form-urlencoded")
+                    .header(CLIENT_VERSION.0, CLIENT_VERSION.1)
                     .body(form.to_string());
                 let sent = r.send().await.with_context(|| format!("cannot reach {}", self.login.server))?;
-                let body = response(sent)
-                    .await
-                    .context("the vault rejected this client_id and secret; copy them again from View API key")?;
+                let body = response(sent).await.map_err(|e| anyhow!("cannot sign in with the API key: {e}"))?;
                 let token = Zeroizing::new(body["access_token"].as_str().context("login: no access_token")?.to_string());
                 let ttl = body["expires_in"].as_u64().unwrap_or(3600).saturating_sub(60);
                 self.token = Some((token.clone(), Instant::now() + Duration::from_secs(ttl)));
                 token
             }
         };
-        let r = self.http.get(self.url("/api/sync?excludeDomains=true")).bearer_auth(&*token);
+        let r = self
+            .http
+            .get(self.url("/api/sync?excludeDomains=true"))
+            .bearer_auth(&*token)
+            .header(CLIENT_VERSION.0, CLIENT_VERSION.1);
         response(r.send().await?).await
     }
 }
@@ -216,8 +241,17 @@ fn unlock_keys(password: &str, kdf: &Kdf, profile: &Value) -> Result<Keys> {
     let master = crypto::stretch(&*crypto::master_key(password, email, kdf)?)?;
     let user = crypto::decrypt(profile["key"].as_str().context("sync has no user key")?, &master)
         .map_err(|_| anyhow!("wrong master password"))?;
+    with_user_key(user, profile)
+}
+
+/// Decrypts the private key, which also proves that `user` is this account's key.
+fn with_user_key(user: Key, profile: &Value) -> Result<Keys> {
     let private = profile["privateKey"].as_str().map(|p| crypto::decrypt(p, &user)).transpose()?;
     Ok(Keys { user, private })
+}
+
+fn user_id(sync: &Value) -> Result<&str> {
+    sync["profile"]["id"].as_str().context("sync has no profile id")
 }
 
 fn list(v: &Value) -> impl Iterator<Item = &Value> {
@@ -253,7 +287,7 @@ fn creds_from(sync: &Value, keys: &Keys, collection: &str) -> Result<Vec<Cred>> 
         bail!("collection {collection:?} matched {} collections; use the collection id", ids.len())
     };
     list(&sync["ciphers"])
-        .filter(|c| c["type"] == 1 && c["deletedDate"].is_null() && list(&c["collectionIds"]).any(|x| x == cid))
+        .filter(|c| (c["type"] == 1 || c["type"] == SSH_KEY) && c["deletedDate"].is_null() && list(&c["collectionIds"]).any(|x| x == cid))
         .map(|c| cred(c, key_for(c)?))
         .collect()
 }
@@ -283,7 +317,7 @@ fn cred(c: &Value, base: &Key) -> Result<Cred> {
             fields.insert(name, Zeroizing::new(s(&f["value"])?.trim().to_string()));
         }
     }
-    Ok(Cred {
+    let mut cred = Cred {
         id: c["id"].as_str().unwrap_or("").to_string(),
         name: s(&c["name"])?.to_string(),
         username: s(&login["username"])?.to_string(),
@@ -291,8 +325,19 @@ fn cred(c: &Value, base: &Key) -> Result<Cred> {
         totp: s(&login["totp"])?,
         uris,
         fields,
-    })
+    };
+    if c["type"] == SSH_KEY {
+        // No login part: the private key stands in for the password, and the user and the
+        // ssh:// URIs come from the custom fields `username` and `uri` (several: comma or space).
+        cred.password = s(&c["sshKey"]["privateKey"])?;
+        cred.username = cred.field("username").to_string();
+        cred.uris = cred.field("uri").split([',', ' ']).filter(|u| !u.is_empty()).map(String::from).collect();
+    }
+    Ok(cred)
 }
+
+/// Bitwarden cipher type of an SSH key item (1 is a login).
+const SSH_KEY: u8 = 5;
 
 /// DPAPI (current user) protect or unprotect.
 fn dpapi(data: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
@@ -360,6 +405,14 @@ mod tests {
     }
 
     #[test]
+    fn user_key_from_elsewhere() {
+        let (sync, keys) = keys("correct horse").unwrap();
+        let same = with_user_key(keys.user.clone(), &sync["profile"]).unwrap();
+        assert_eq!(creds_from(&sync, &same, "Valet").unwrap().len(), 2);
+        assert!(with_user_key(vec![1; 64].into(), &sync["profile"]).is_err());
+    }
+
+    #[test]
     fn prelogin_kdf() {
         assert!(matches!(kdf(&json!({"kdf": 0, "kdfIterations": 600000})).unwrap(), Kdf::Pbkdf2 { iterations: 600000 }));
         let a = json!({"kdf": 1, "kdfIterations": 3, "kdfMemory": 64, "kdfParallelism": 4});
@@ -388,5 +441,41 @@ mod tests {
         assert_eq!((v.email(), v.login.device_id.as_str()), ("t@example.com", login.device_id.as_str()));
         assert!(!v.is_unlocked());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// The login names a client version, and a refusal shows the server's own reason.
+    #[tokio::test]
+    async fn login_request() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let request = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            let (mut buf, mut got) = ([0; 4096], String::new());
+            while !got.contains("deviceName=valet") {
+                let n = s.read(&mut buf).unwrap();
+                got.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            let body = r#"{"error_description":"no such key"}"#;
+            write!(s, "HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+            got.to_lowercase()
+        });
+        let text = String::new;
+        let login = Login { server: url, client_id: "user.1".into(), client_secret: text(), device_id: text(), email: text() };
+        let error = Vault::new(login).unwrap().fetch().await.unwrap_err().to_string();
+        assert!(error.contains("no such key"), "{error}");
+        assert!(request.join().unwrap().contains("bitwarden-client-version: 2025.1.0"));
+    }
+
+    /// Against the real server with the saved login; prints only the server's answer to the login.
+    #[tokio::test]
+    #[ignore]
+    async fn live_login() {
+        let mut v = Vault::load(&crate::agent::home()).unwrap().unwrap();
+        println!("server {}", v.server());
+        match v.fetch().await {
+            Ok(s) => println!("signed in, {} ciphers", s["ciphers"].as_array().map_or(0, Vec::len)),
+            Err(e) => panic!("{e:#}"),
+        }
     }
 }

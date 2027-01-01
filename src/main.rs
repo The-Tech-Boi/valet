@@ -3,6 +3,7 @@
 
 mod agent;
 mod audit;
+mod bitwarden;
 mod broker;
 mod browser;
 mod check;

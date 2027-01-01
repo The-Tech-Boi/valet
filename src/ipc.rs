@@ -5,7 +5,7 @@
 //! Requests: {"op":"call","tool","args"}, {"op":"resolve","refs","what"}, {"op":"unlock"},
 //! {"op":"lock"}, {"op":"status"}, {"op":"stop"}.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -33,7 +33,7 @@ use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const ERROR_FILE_NOT_FOUND: i32 = 2;
-const ERROR_PIPE_BUSY: i32 = 231;
+pub const ERROR_PIPE_BUSY: i32 = 231;
 const DETACHED_PROCESS: u32 = 0x8;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
 const HANDLE_FLAG_INHERIT: u32 = 1;
@@ -62,7 +62,7 @@ pub fn send(req: &Value, start: bool) -> Result<Value> {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    check_owner(&pipe)?;
+    check_owner(&pipe, &name())?;
     (&pipe).write_all(format!("{req}\n").as_bytes())?;
     let mut line = String::new();
     BufReader::new(&pipe).read_line(&mut line)?;
@@ -89,8 +89,8 @@ fn spawn_agent() -> Result<()> {
     Ok(())
 }
 
-/// The agent sets the pipe's owner to this user; anyone else's pipe under our name is a squatter.
-fn check_owner(pipe: &File) -> Result<()> {
+/// The server process sets the pipe's owner to this user; anyone else's pipe under `name` is a squatter.
+pub fn check_owner(pipe: &impl AsRawHandle, name: &str) -> Result<()> {
     let token = token_user()?;
     let mut owner = PSID::default();
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -108,7 +108,7 @@ fn check_owner(pipe: &File) -> Result<()> {
         let ours = err.is_ok() && EqualSid(owner, sid(&token)).is_ok();
         LocalFree(Some(HLOCAL(sd.0)));
         if !ours {
-            bail!("the pipe {} is not owned by this user; refusing to use it", name());
+            bail!("the pipe {name} is not owned by this user; refusing to use it");
         }
     }
     Ok(())

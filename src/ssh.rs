@@ -1,17 +1,22 @@
-//! ssh_exec: password SSH. The host key must already be in ~/.ssh/known_hosts, so the password never
-//! goes to a server that cannot be verified.
+//! ssh_exec: password or private-key SSH (an SSH key item's key is in `password`). The host key must
+//! already be in ~/.ssh/known_hosts, so a password never goes to a server that cannot be verified.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use russh::keys::known_hosts::known_host_keys_path;
-use russh::keys::{Algorithm, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{decode_secret_key, Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{client, ChannelMsg, Disconnect, Preferred};
 use serde_json::{json, Value};
 
 use crate::cred::{fail, within, Cred, Endpoint, Error, Result};
 use crate::http::output;
+
+/// ssh_exec is off unless VALET_SSH=yes: an SSH agent already covers SSH for most setups.
+pub fn enabled() -> bool {
+    std::env::var("VALET_SSH").is_ok_and(|v| matches!(v.to_lowercase().as_str(), "yes" | "true" | "1"))
+}
 
 /// command None = sign in only ({"status": "signed in"}); else {"status", "exit_code", "stdout", "stderr"}.
 /// `timeout` covers connecting, signing in and the command together.
@@ -50,7 +55,16 @@ pub async fn exec(cred: &Cred, ep: &Endpoint, command: Option<&str>, timeout: Du
             }
             Err(e) => return Err(fail(e)),
         };
-        let auth = session.authenticate_password(&cred.username, cred.password.as_str()).await.map_err(fail)?;
+        let auth = if cred.password.starts_with("-----BEGIN") {
+            // The key error could quote the key, so it gets a fixed message.
+            let key = decode_secret_key(&cred.password, None)
+                .map_err(|_| fail("cannot read the item's private key; it must be an unencrypted OpenSSH key"))?;
+            let hash = session.best_supported_rsa_hash().await.map_err(fail)?.flatten();
+            session.authenticate_publickey(&cred.username, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await
+        } else {
+            session.authenticate_password(&cred.username, cred.password.as_str()).await
+        }
+        .map_err(fail)?;
         if !auth.success() {
             return Err(Error::Failed(format!("Authentication failed for {} on {}", cred.username, ep.host)));
         }
@@ -110,17 +124,23 @@ mod tests {
     use base64::Engine;
     use hmac::{Hmac, KeyInit, Mac};
     use russh::keys::PrivateKey;
-    use russh::server::{self, Auth, Msg, Session};
+    use russh::keys::ssh_key::LineEnding;
+    use russh::server::{self, Auth, Msg, Session, VerifiedPublicKey};
     use russh::{Channel, ChannelId};
 
+    /// Accepts svc-user with PASSWORD or with the private key of this public key.
     #[derive(Clone)]
-    struct Fake;
+    struct Fake(PublicKey);
 
     impl server::Handler for Fake {
         type Error = russh::Error;
 
         async fn auth_password(&mut self, user: &str, password: &str) -> std::result::Result<Auth, Self::Error> {
             Ok(if (user, password) == ("svc-user", PASSWORD) { Auth::Accept } else { Auth::reject() })
+        }
+
+        async fn auth_publickey(&mut self, user: &str, key: VerifiedPublicKey<'_>) -> std::result::Result<Auth, Self::Error> {
+            Ok(if user == "svc-user" && key.public_key.key_data() == self.0.key_data() { Auth::Accept } else { Auth::reject() })
         }
 
         async fn channel_open_session(
@@ -143,7 +163,7 @@ mod tests {
         }
     }
 
-    async fn serve(key: PrivateKey) -> u16 {
+    async fn serve(key: PrivateKey, client: PublicKey) -> u16 {
         let config = Arc::new(server::Config {
             keys: vec![key],
             auth_rejection_time: Duration::ZERO,
@@ -154,9 +174,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
-                let config = config.clone();
+                let (config, client) = (config.clone(), client.clone());
                 tokio::spawn(async move {
-                    if let Ok(running) = server::run_stream(config, sock, Fake).await {
+                    if let Ok(running) = server::run_stream(config, sock, Fake(client)).await {
                         let _ = running.await;
                     }
                 });
@@ -182,10 +202,11 @@ mod tests {
 
     // One test: the scenarios share the process-wide USERPROFILE.
     #[tokio::test]
-    async fn exec_checks_host_key_and_password() {
+    async fn exec_checks_host_key_password_and_key() {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let port = serve(key.clone()).await;
+        let client = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let port = serve(key.clone(), client.public_key().clone()).await;
         let home = std::env::temp_dir().join(format!("valet-ssh-test-{}", std::process::id()));
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
         std::env::set_var("USERPROFILE", &home);
@@ -203,6 +224,17 @@ mod tests {
         assert_eq!(exec(&good, &ep, None, t).await.unwrap(), json!({"status": "signed in"}));
         let e = exec(&wrong, &ep, Some("uptime"), t).await.unwrap_err().to_string();
         assert!(e.contains("Authentication") && !e.contains("not-it"), "{e}");
+
+        // SSH key item: the private key is in `password`.
+        let pem = |k: &PrivateKey| k.to_openssh(LineEnding::LF).unwrap().to_string();
+        let (keyed, _) = cred(&pem(&client), port);
+        assert_eq!(exec(&keyed, &ep, Some("id"), t).await.unwrap()["exit_code"], 3);
+        let (other_key, _) = cred(&pem(&other), port);
+        assert!(exec(&other_key, &ep, Some("id"), t).await.unwrap_err().to_string().contains("Authentication"));
+        let (junk, _) = cred("-----BEGIN OPENSSH PRIVATE KEY-----
+secretjunk", port);
+        let e = exec(&junk, &ep, Some("id"), t).await.unwrap_err().to_string();
+        assert!(e.contains("cannot read the item's private key") && !e.contains("secretjunk"), "{e}");
 
         trust(format!("[127.0.0.1]:{} {}\n", port + 1, key.public_key().to_openssh().unwrap()));
         assert!(matches!(exec(&good, &ep, Some("x"), t).await, Err(Error::Refused(m)) if m.contains("is not in ~/.ssh/known_hosts")));

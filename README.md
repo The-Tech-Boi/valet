@@ -42,7 +42,7 @@ There are three ways in:
 
 | Who | How | Secret ever in the caller? |
 |---|---|---|
-| Coding assistant | MCP tools: `http_request`, `browser_login`, `ssh_exec`, `win_exec`, `sql_query`, `rdp_open`, `check_credentials` | No |
+| Coding assistant | MCP tools: `http_request`, `browser_login`, `win_exec`, `sql_query`, `rdp_open`, `check_credentials`, `ssh_exec` (off by default) | No |
 | Script you wrote | `valet run -- <command>` with `valet://` references in the environment | In the script's memory only; its output is redacted |
 | You, at the terminal | `valet rdp <item>`, `valet check` | No (Windows gets the RDP login directly) |
 
@@ -79,14 +79,22 @@ Windows 10 or 11 (valet's windows use the WebView2 runtime that ships with them)
    `--cdp-endpoint http://127.0.0.1:9333`).
 
 The first tool call starts a background agent, which opens an Unlock window for your master password and
-then serves every MCP client until `valet lock` or `valet stop`. It reads the vault when it unlocks, so
-after changing items run `valet lock`; the next call unlocks again with the current items.
+then serves every MCP client until `valet lock` or `valet stop`. `list_credentials`, `check_credentials` and a
+lookup of an unknown name fetch the vault again, so new and changed items show up without locking.
+
+**Unlocking with the Bitwarden app.** If Bitwarden desktop is running with *Unlock with Windows Hello* on and has
+been unlocked since it started, valet asks for Windows Hello instead of the master password. If your server also
+turns on shared unlock, no prompt is needed, and typing the master password in valet unlocks Bitwarden too. On
+Vaultwarden 1.38 or later, add `innovation-sprint-shared-unlock-part-2` to `EXPERIMENTAL_CLIENT_FEATURE_FLAGS`. The
+cost: while Bitwarden is unlocked, any program running as you can then get the vault key without a prompt. This
+uses Bitwarden's internal protocol, which an update may change; valet then goes back to the master password.
 
 Environment variables (no config files):
 
 | Variable | Default |
 |---|---|
 | `VALET_COLLECTION` | `Agent` (collection name or id) |
+| `VALET_SSH` | off; `yes` turns on `ssh_exec` (then run `valet stop` and restart the MCP client) |
 | `VALET_CDP` | `http://127.0.0.1:9333` |
 | `VALET_DIR` | `%LOCALAPPDATA%\valet` (login, audit log, browser profile) |
 
@@ -98,11 +106,15 @@ where it may be used, and the scheme of each URI says how:
 | URI | Used by | Notes |
 |---|---|---|
 | `https://api.example.com` | `http_request`, `browser_login` | exact host; `https://*.example.com` for subdomains |
-| `ssh://10.0.0.5` | `ssh_exec` | password SSH; the host key must already be in `~/.ssh/known_hosts` |
+| `ssh://10.0.0.5` | `ssh_exec` | needs `VALET_SSH=yes`; password or key SSH; the host key must already be in `~/.ssh/known_hosts` |
 | `winrm://10.0.0.6` | `win_exec` | PowerShell over WinRM, Negotiate/NTLM, port 5985, message-encrypted (`winrms://` for 5986) |
 | `mssql://10.0.0.7` | `sql_query` | `DOMAIN\user` signs in with Windows auth, otherwise a SQL login |
 | `rdp://10.0.0.6` | `rdp_open` | opens Remote Desktop for you, already signed in |
 | `10.0.0.8` (no scheme) | `check_credentials` | never signed in to; reports which server ports are open so you know which scheme to add |
+
+An **SSH key** item works with `ssh_exec` too: it has no login part, so add custom fields `username` and `uri`
+(`ssh://host`, several separated by commas). valet signs in with its private key, which must not have a
+passphrase.
 
 Any URI may add a `:port`. One item can list several URIs: a Windows server login might carry `winrm://`,
 `rdp://` and `mssql://` for the same host. A password is never sent to a host or protocol the item does not
@@ -158,8 +170,9 @@ too); no custom fields (form, daily approval). If the form is unusual, add for e
   characters).
 - `browser_login(credential, url)`: reuses a tab on an allowed host or opens the URL; fills username,
   password and TOTP; returns status, URL and title only. It re-checks the page host before typing anything.
-- `ssh_exec(credential, command, host, timeout)`: returns exit code, stdout, stderr. (Key-based SSH: use an
-  SSH agent.)
+- `ssh_exec(credential, command, host, timeout)`: returns exit code, stdout, stderr. Off unless `VALET_SSH=yes`:
+  for key-based SSH an SSH agent (such as the one in Bitwarden desktop) already keeps the key out of reach.
+  Turn it on for password SSH, or to approve and log each command.
 - `win_exec(credential, command, host, timeout)`: PowerShell over WinRM; returns exit code, stdout, stderr.
 - `sql_query(credential, query, database, host, max_rows)`: T-SQL, autocommit.
 - `rdp_open(credential, host)`: stores the login as a Windows domain credential for `TERMSRV/<host>` (only
@@ -214,7 +227,7 @@ What happens then:
 
 This works for any language, because every language reads environment variables (`$env:SQL_PASS`,
 `process.env.API_TOKEN`, `$API_TOKEN`). Still, when a coding assistant runs the job and the script only
-calls an API or runs commands on a server, let it use `http_request`, `ssh_exec` or `win_exec` directly:
+calls an API or runs commands on a server, let it use `http_request` or `win_exec` directly:
 then no process outside valet ever holds the secret. `valet run` is for code that really needs the value
 itself, such as a database driver.
 
@@ -227,7 +240,7 @@ valet check
 ```
 
 It asks once, tries every item's sign-in and prints `ok`, `failed` or `skipped` per URI. Fix only the
-failed ones in the vault, run `valet lock`, then check again.
+failed ones in the vault, then check again.
 
 ## Command line
 

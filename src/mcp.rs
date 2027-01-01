@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 const INSTRUCTIONS: &str = "Uses credentials from a vault without ever revealing them. Call list_credentials to see what \
 exists, where each credential may be used and with which tools. Then use http_request for APIs, browser_login \
-for web logins, ssh_exec / win_exec for commands on servers, sql_query for SQL Server, rdp_open to open a \
+for web logins, win_exec for commands on Windows servers, sql_query for SQL Server, rdp_open to open a \
 Remote Desktop window for the user. Secret values never appear in results; anything secret that echoes back \
 is shown as [REDACTED:<name>]. Some operations pop up an approval dialog for the user and wait for the answer. \
 For scripts that need a password, do not hardcode it: put NAME=valet://<item>/password in the environment \
@@ -36,7 +36,7 @@ pub fn serve(input: impl BufRead, mut output: impl Write, mut call: impl FnMut(&
                 "instructions": INSTRUCTIONS,
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/list" => Ok(json!({"tools": tools(crate::ssh::enabled())})),
             "tools/call" => {
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 let out = call(params["name"].as_str().unwrap_or(""), args);
@@ -83,11 +83,12 @@ fn annotations(name: &str) -> Value {
     })
 }
 
-fn tools() -> Vec<Value> {
+/// ssh_exec is only offered when `ssh` is on.
+fn tools(ssh: bool) -> Vec<Value> {
     let s = json!({"type": "string"});
     let credential = json!({"type": "string", "description": "credential name or id"});
     let host = json!({"type": "string", "description": "pick one of the item's hosts when it lists several"});
-    vec![
+    let mut all = vec![
         tool(
             "list_credentials",
             "List the credentials available to you: name, id, allowed web hosts, which tools each one works \
@@ -126,10 +127,9 @@ tab with your own browser tools. Refuses pages on hosts the credential is not al
         ),
         tool(
             "ssh_exec",
-            "Run a shell command over SSH with the credential's username and password, on the item's ssh:// \
-URI (pass host to pick one when it lists several). The server's host key must already be trusted \
-in ~/.ssh/known_hosts. Returns exit_code, stdout and stderr. For key-based SSH use the normal ssh \
-command instead (the SSH agent handles it).",
+            "Run a shell command over SSH with the credential's username and password, or an SSH key item's \
+private key, on the item's ssh:// URI (pass host to pick one when it lists several). The server's \
+host key must already be trusted in ~/.ssh/known_hosts. Returns exit_code, stdout and stderr.",
             json!({"credential": credential, "command": s, "host": host, "timeout": {"type": "number", "default": 60}}),
             &["credential", "command"],
         ),
@@ -169,7 +169,9 @@ importing credentials to find wrong passwords.",
             json!({"credentials": {"type": "array", "items": {"type": "string"}}}),
             &[],
         ),
-    ]
+    ];
+    all.retain(|t| ssh || t["name"] != "ssh_exec");
+    all
 }
 
 #[cfg(test)]
@@ -203,9 +205,11 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["browser_login", "check_credentials", "http_request", "list_credentials", "rdp_open", "sql_query", "ssh_exec", "win_exec"]
+            ["browser_login", "check_credentials", "http_request", "list_credentials", "rdp_open", "sql_query", "win_exec"]
         );
-        for t in resp[1]["result"]["tools"].as_array().unwrap() {
+        let all = tools(true);
+        assert!(all.iter().any(|t| t["name"] == "ssh_exec"));
+        for t in &all {
             let hints = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
             assert!(hints.iter().all(|h| t["annotations"][h].is_boolean()), "{t}");
         }
