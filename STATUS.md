@@ -1,6 +1,6 @@
-Next: decide between fingerprint unlock (works now) and prompt-free shared unlock (needs Vaultwarden 1.38 and a server flag).
+Next: check shared unlock live in both directions, then open the pull request from `rust-rewrite` to `main`.
 
-- On this branch, installed but not committed: unlock through the Bitwarden app, SSH key items, vault re-sync on listing, `ssh_exec` off unless `VALET_SSH=yes`.
-- `rust-rewrite` is 2 commits behind `main` (README badge, tool hints); merge `main` in before committing.
-- The v0.2.0 release has none of the above; cut v0.2.1 once this lands.
-- Shared unlock, which also unlocks Bitwarden from valet, is built and tested only against a simulated app; it has not run live.
+- Merged with `main`; tests and clippy pass.
+- Unlocking valet through Bitwarden with Windows Hello works live.
+- Shared unlock (no prompt, and valet unlocking Bitwarden) is tested only against a simulated app. It needs Vaultwarden 1.38 or later with `innovation-sprint-shared-unlock-part-2` on.
+- The v0.2.0 release has none of this; cut v0.2.1 once it is on `main`.
