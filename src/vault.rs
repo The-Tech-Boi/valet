@@ -19,6 +19,9 @@ use crate::crypto::{self, uuid, Kdf, Key};
 
 /// Bitwarden DeviceType 23 = Windows CLI.
 const DEVICE_TYPE: &str = "23";
+/// Vaultwarden 1.38 refuses a login without it, and servers leave SSH key items out of a sync for
+/// clients older than 2024.12. Below 2026.10.1, the first version with V2 encryption, which valet lacks.
+const CLIENT_VERSION: (&str, &str) = ("Bitwarden-Client-Version", "2025.1.0");
 
 #[derive(serde::Serialize, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 struct Login {
@@ -109,13 +112,14 @@ impl Vault {
         Ok(())
     }
 
-    /// Unlock with the key held by a running Bitwarden app (may show a Windows Hello prompt).
-    pub async fn unlock_from_bitwarden(&mut self) -> Result<()> {
+    /// Unlock with the key held by a running Bitwarden app (may show a Windows Hello prompt). False if
+    /// the app has none to give; an error if the vault server cannot be used, so no password will help.
+    pub async fn unlock_from_bitwarden(&mut self) -> Result<bool> {
         let sync = self.fetch().await?;
-        let key = bitwarden::user_key(user_id(&sync)?).await?;
+        let Ok(key) = bitwarden::user_key(user_id(&sync)?).await else { return Ok(false) };
         self.keys = Some(with_user_key(key, &sync["profile"])?);
         self.sync = Some(sync);
-        Ok(())
+        Ok(true)
     }
 
     /// Offer the unlock to a running Bitwarden app, if it shares unlocks.
@@ -186,23 +190,21 @@ impl Vault {
                     .http
                     .post(self.url("/identity/connect/token"))
                     .header("content-type", "application/x-www-form-urlencoded")
+                    .header(CLIENT_VERSION.0, CLIENT_VERSION.1)
                     .body(form.to_string());
                 let sent = r.send().await.with_context(|| format!("cannot reach {}", self.login.server))?;
-                let body = response(sent)
-                    .await
-                    .context("the vault rejected this client_id and secret; copy them again from View API key")?;
+                let body = response(sent).await.map_err(|e| anyhow!("cannot sign in with the API key: {e}"))?;
                 let token = Zeroizing::new(body["access_token"].as_str().context("login: no access_token")?.to_string());
                 let ttl = body["expires_in"].as_u64().unwrap_or(3600).saturating_sub(60);
                 self.token = Some((token.clone(), Instant::now() + Duration::from_secs(ttl)));
                 token
             }
         };
-        // The server leaves SSH key items out for clients older than 2024.12.
         let r = self
             .http
             .get(self.url("/api/sync?excludeDomains=true"))
             .bearer_auth(&*token)
-            .header("Bitwarden-Client-Version", "2025.1.0");
+            .header(CLIENT_VERSION.0, CLIENT_VERSION.1);
         response(r.send().await?).await
     }
 }
@@ -439,5 +441,41 @@ mod tests {
         assert_eq!((v.email(), v.login.device_id.as_str()), ("t@example.com", login.device_id.as_str()));
         assert!(!v.is_unlocked());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// The login names a client version, and a refusal shows the server's own reason.
+    #[tokio::test]
+    async fn login_request() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let request = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            let (mut buf, mut got) = ([0; 4096], String::new());
+            while !got.contains("deviceName=valet") {
+                let n = s.read(&mut buf).unwrap();
+                got.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            let body = r#"{"error_description":"no such key"}"#;
+            write!(s, "HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+            got.to_lowercase()
+        });
+        let text = String::new;
+        let login = Login { server: url, client_id: "user.1".into(), client_secret: text(), device_id: text(), email: text() };
+        let error = Vault::new(login).unwrap().fetch().await.unwrap_err().to_string();
+        assert!(error.contains("no such key"), "{error}");
+        assert!(request.join().unwrap().contains("bitwarden-client-version: 2025.1.0"));
+    }
+
+    /// Against the real server with the saved login; prints only the server's answer to the login.
+    #[tokio::test]
+    #[ignore]
+    async fn live_login() {
+        let mut v = Vault::load(&crate::agent::home()).unwrap().unwrap();
+        println!("server {}", v.server());
+        match v.fetch().await {
+            Ok(s) => println!("signed in, {} ciphers", s["ciphers"].as_array().map_or(0, Vec::len)),
+            Err(e) => panic!("{e:#}"),
+        }
     }
 }

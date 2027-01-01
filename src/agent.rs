@@ -133,7 +133,7 @@ impl Agent {
     /// If the vault is locked, unlock through the Bitwarden app, else ask the master password (up to 3 tries).
     async fn unlock(&self, vault: &Mutex<Vault>) -> Result<()> {
         let mut v = vault.lock().await; // held while asking: concurrent callers wait for this unlock
-        if v.is_unlocked() || v.unlock_from_bitwarden().await.is_ok() {
+        if v.is_unlocked() || v.unlock_from_bitwarden().await.map_err(fail)? {
             return Ok(());
         }
         let mut error: Option<String> = None;
